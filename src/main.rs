@@ -8,7 +8,7 @@ use std::{env, time::Duration};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer, filter::filter_fn, prelude::*};
 
 use crate::config::{ServeConfig, setting};
 
@@ -48,9 +48,16 @@ enum Command {
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     let filter = EnvFilter::try_new(setting("RUST_LOG", "info")?).context("invalid RUST_LOG")?;
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(filter)
+    tracing_subscriber::registry()
+        .with(filter)
+        // SDK and transport diagnostics can contain signed request URLs.
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_filter(filter_fn(|meta| {
+                    meta.target() == "data_storage" || meta.target().starts_with("data_storage::")
+                })),
+        )
         .init();
 
     match command {

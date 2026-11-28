@@ -7,6 +7,8 @@ const reset = document.getElementById("upload-reset");
 const progress = document.getElementById("upload-progress");
 const status = document.getElementById("upload-status");
 const csrf = form.elements.namedItem("csrf").value;
+const shareList = document.getElementById("share-list");
+const shareStatus = document.getElementById("share-status");
 let attempt;
 
 fileInput.disabled = false;
@@ -65,6 +67,64 @@ function putFile(target, file) {
     });
 }
 
+function showShare(file, name) {
+    const row = document.createElement("li");
+    row.dataset.fileId = file.id;
+    const label = document.createElement("strong");
+    label.textContent = name;
+    row.append(label);
+    if (file.share_active) {
+        const actions = document.createElement("div");
+        const link = document.createElement("a");
+        link.href = file.share_url;
+        link.rel = "noreferrer";
+        link.textContent = "Open share link";
+        actions.append(link);
+        for (const [action, text] of [["copy", "Copy link"], ["revoke", "Revoke link"]]) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "secondary";
+            button.dataset.shareAction = action;
+            button.textContent = text;
+            actions.append(" ", button);
+        }
+        row.append(actions);
+    } else {
+        const message = document.createElement("p");
+        message.textContent = "Link revoked";
+        row.append(message);
+    }
+    const previous = Array.from(shareList.children).find((item) => item.dataset.fileId === file.id);
+    if (previous) previous.replaceWith(row);
+    else shareList.prepend(row);
+}
+
+shareList.addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-share-action]");
+    if (!button || button.disabled) return;
+    const row = button.closest("li[data-file-id]");
+    if (button.dataset.shareAction === "copy") {
+        try {
+            await navigator.clipboard.writeText(row.querySelector("a").href);
+            shareStatus.textContent = "Link copied.";
+        } catch {
+            shareStatus.textContent = "Could not copy automatically. Copy the address from the share link.";
+        }
+        return;
+    }
+    if (!confirm("Revoke this link? Anyone using it will lose access.")) return;
+    button.disabled = true;
+    try {
+        const id = row.dataset.fileId;
+        await post(`/api/uploads/${id}/revoke`);
+        showShare({ id, share_active: false }, row.querySelector("strong").textContent);
+        shareStatus.textContent = "Link revoked.";
+    } catch (error) {
+        button.disabled = false;
+        shareStatus.textContent = error.message;
+    }
+});
+
 form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const file = fileInput.files[0];
@@ -100,7 +160,7 @@ form.addEventListener("submit", async (event) => {
             }
         }
         status.textContent = "Verifying upload…";
-        await post(`/api/uploads/${attempt.id}/complete`).catch((error) => {
+        const completed = await post(`/api/uploads/${attempt.id}/complete`).catch((error) => {
             if (attempt.transfer === "uncertain" && error.status === 409) {
                 attempt.transfer = "unsent";
                 if (putError) throw putError;
@@ -108,7 +168,8 @@ form.addEventListener("submit", async (event) => {
             throw error;
         });
         progress.value = 100;
-        status.textContent = "Upload complete.";
+        showShare(completed, file.name);
+        status.textContent = "Upload complete. The link is listed under Your files.";
         finished = true;
     } catch (error) {
         if (!progress.hasAttribute("value")) progress.value = 0;

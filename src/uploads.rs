@@ -12,7 +12,7 @@ use aws_sdk_s3::{
 };
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,10 @@ use crate::{auth, config::setting};
 const MAX_SINGLE_PUT_BYTES: i64 = 5_000_000_000;
 const PUT_TTL_SECONDS: i32 = 300;
 const COMPLETION_TTL_SECONDS: i32 = 900;
+const DOWNLOAD_TTL_SECONDS: u64 = 60;
+const PREVIEW_BYTES: usize = 24;
+const ATTACHMENT_TYPE: &str = "application/octet-stream";
+const SHARE_PAGE_SIZE: usize = 30;
 
 /// Storage client and upload policy shared by handlers and the cleanup worker.
 ///
@@ -36,6 +40,7 @@ pub(crate) struct Uploads {
     bucket: String,
     pub(crate) origin: String,
     max_bytes: i64,
+    public_base: Url,
 }
 
 /// Raw creation parameters; validation occurs before a row is created.
@@ -60,12 +65,14 @@ struct PresignedPut {
     headers: BTreeMap<String, String>,
 }
 
-/// Ready-file metadata persisted by completion and returned unchanged on replay.
+/// Persisted ready-file metadata and its stable link, including revocation state.
 #[derive(Serialize)]
 pub(crate) struct CompletedUpload {
     id: String,
     size: i64,
     media_type: String,
+    share_url: String,
+    share_active: bool,
 }
 
 /// An owner-scoped upload row. Ready rows have both verified metadata fields.
@@ -77,6 +84,8 @@ struct UploadRow {
     declared_size: i64,
     verified_size: Option<i64>,
     verified_media_type: Option<String>,
+    share_token: Option<String>,
+    share_revoked_at: Option<OffsetDateTime>,
     status: String,
     put_expires_at: OffsetDateTime,
     unexpired: bool,
@@ -90,15 +99,25 @@ struct CleanupClaim {
     lease: OffsetDateTime,
 }
 
+/// An owner-visible file; revoked links are omitted from the management page.
+pub(crate) struct OwnedShare {
+    pub(crate) id: i64,
+    pub(crate) filename: String,
+    pub(crate) url: Option<String>,
+}
+
 pub(crate) enum UploadError {
     Client(StatusCode, &'static str),
     Internal(anyhow::Error),
 }
 
 impl From<sqlx::Error> for UploadError {
-    /// Retains a database error for server-side logging.
+    /// Retains the SQLSTATE but not details that may contain share tokens.
     fn from(error: sqlx::Error) -> Self {
-        Self::Internal(error.into())
+        let code = error.as_database_error().and_then(|e| e.code());
+        Self::Internal(anyhow::anyhow!(
+            "upload database operation failed (SQLSTATE {code:?})"
+        ))
     }
 }
 
@@ -134,6 +153,7 @@ impl Uploads {
     pub(crate) async fn from_env(production: bool) -> Result<Self> {
         let bucket = setting("APP_S3_BUCKET", "")?;
         ensure!(!bucket.is_empty(), "APP_S3_BUCKET is required");
+        let public_base = public_base(&setting("APP_PUBLIC_BASE_URL", "")?, production)?;
         let origin_value = setting("APP_S3_ORIGIN", "")?;
         let origin =
             Url::parse(&origin_value).context("APP_S3_ORIGIN must be an HTTP(S) origin")?;
@@ -178,6 +198,7 @@ impl Uploads {
         Ok(Self {
             client: Client::from_conf(builder.build()),
             bucket,
+            public_base,
             origin: origin_value,
             max_bytes,
         })
@@ -325,7 +346,7 @@ impl Uploads {
     ) -> Result<CompletedUpload, UploadError> {
         let row = upload_by_id(pool, owner, id).await?;
         if row.status == "ready" {
-            return ready(row);
+            return self.ready(row);
         }
         if row.status != "pending" || !row.unexpired {
             return Err(expired());
@@ -344,7 +365,7 @@ impl Uploads {
             Err(error) => {
                 let current = upload_by_id(pool, owner, id).await?;
                 if current.status == "ready" {
-                    return ready(current);
+                    return self.ready(current);
                 }
                 if current.status != "pending" || !current.unexpired {
                     return Err(expired());
@@ -372,13 +393,15 @@ impl Uploads {
                 "Stored file size does not match the declaration or exceeds the current limit.",
             ));
         }
-        let media_type = head
-            .content_type()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("application/octet-stream");
+        let media_type = if size >= 3 && head.content_encoding().is_none() {
+            self.inspect_prefix(&row.object_key, size).await?
+        } else {
+            ATTACHMENT_TYPE
+        };
+        let token = hex::encode(auth::random_token()?);
         let updated: Option<UploadRow> = sqlx::query_as(
             "UPDATE files SET status = 'ready', verified_size = $3,
-                              verified_media_type = $4, cleanup_after = NULL
+                              verified_media_type = $4, cleanup_after = NULL, share_token = $5
              WHERE id = $1 AND owner_id = $2 AND status = 'pending'
                AND upload_expires_at > clock_timestamp()
              RETURNING *, upload_expires_at > clock_timestamp() AS unexpired",
@@ -387,6 +410,7 @@ impl Uploads {
         .bind(owner)
         .bind(size)
         .bind(media_type)
+        .bind(token)
         .fetch_optional(pool)
         .await?;
         let row = match updated {
@@ -394,10 +418,169 @@ impl Uploads {
             None => upload_by_id(pool, owner, id).await?,
         };
         if row.status == "ready" {
-            ready(row)
+            self.ready(row)
         } else {
             Err(expired())
         }
+    }
+
+    /// Reads a small prefix and never buffers the whole object.
+    async fn inspect_prefix(&self, key: &str, size: i64) -> Result<&'static str, UploadError> {
+        let limit = size.min(PREVIEW_BYTES as i64) as usize;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut object = self
+                .client
+                .get_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .range(format!("bytes=0-{}", limit - 1))
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("reading S3 object prefix failed"))?;
+            if object.content_encoding().is_some() {
+                return Ok(ATTACHMENT_TYPE);
+            }
+            let mut prefix = [0; PREVIEW_BYTES];
+            let mut length = 0;
+            while length < limit {
+                let Some(chunk) = object
+                    .body
+                    .try_next()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("streaming S3 object prefix failed"))?
+                else {
+                    break;
+                };
+                let count = chunk.len().min(limit - length);
+                prefix[length..length + count].copy_from_slice(&chunk[..count]);
+                length += count;
+            }
+            Ok(raster_type(&prefix[..length]).unwrap_or(ATTACHMENT_TYPE))
+        })
+        .await
+        .context("timed out inspecting uploaded object")?
+    }
+
+    /// Returns a freshly signed GET only for a ready, unrevoked capability.
+    ///
+    /// Holds a shared row lock during signing so revocation cannot commit
+    /// before an in-flight signer finishes authorizing its URL.
+    pub(crate) async fn download(
+        &self,
+        pool: &PgPool,
+        token: &str,
+    ) -> Result<Option<HeaderValue>, UploadError> {
+        if token.len() != 64
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Ok(None);
+        }
+        let mut tx = pool.begin().await?;
+        let file: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT object_key, original_filename, verified_media_type FROM files
+             WHERE share_token = $1 AND status = 'ready' AND share_revoked_at IS NULL FOR SHARE",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((key, name, media_type)) = file else {
+            return Ok(None);
+        };
+        let (media_type, disposition) = match media_type.as_str() {
+            "image/png" | "image/jpeg" => (media_type.as_str(), "inline".to_owned()),
+            _ => (ATTACHMENT_TYPE, attachment(&name)),
+        };
+        let config = PresigningConfig::expires_in(Duration::from_secs(DOWNLOAD_TTL_SECONDS))
+            .context("invalid download signing duration")?;
+        let request = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .response_content_type(media_type)
+            .response_content_disposition(disposition)
+            .response_cache_control("private, no-store")
+            .presigned(config);
+        let signed = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .context("timed out signing S3 download")?
+            .map_err(|_| anyhow::anyhow!("signing S3 download failed"))?;
+        let mut location = HeaderValue::from_str(signed.uri())
+            .map_err(|_| anyhow::anyhow!("invalid S3 download redirect"))?;
+        location.set_sensitive(true);
+        tx.commit().await?;
+        Ok(Some(location))
+    }
+
+    /// Revokes the owner's ready link, returning false if no such file belongs to them.
+    pub(crate) async fn revoke(pool: &PgPool, owner: i64, id: i64) -> Result<bool, UploadError> {
+        let result = sqlx::query(
+            "UPDATE files SET share_revoked_at = COALESCE(share_revoked_at, clock_timestamp())
+             WHERE id = $1 AND owner_id = $2 AND status = 'ready' AND share_token IS NOT NULL",
+        )
+        .bind(id)
+        .bind(owner)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    /// Lists one reverse-ID page of ready files owned by the signed-in account.
+    pub(crate) async fn owned_shares(
+        &self,
+        pool: &PgPool,
+        owner: i64,
+        before: Option<i64>,
+    ) -> Result<(Vec<OwnedShare>, Option<i64>), UploadError> {
+        let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, original_filename,
+                    CASE WHEN share_revoked_at IS NULL THEN share_token END
+             FROM files WHERE owner_id = $1 AND status = 'ready' AND share_token IS NOT NULL
+               AND id < $2
+             ORDER BY id DESC LIMIT $3",
+        )
+        .bind(owner)
+        .bind(before.unwrap_or(i64::MAX))
+        .bind((SHARE_PAGE_SIZE + 1) as i64)
+        .fetch_all(pool)
+        .await?;
+        let next = rows
+            .get(SHARE_PAGE_SIZE)
+            .map(|_| rows[SHARE_PAGE_SIZE - 1].0);
+        let files = rows
+            .into_iter()
+            .take(SHARE_PAGE_SIZE)
+            .map(|(id, filename, token)| OwnedShare {
+                id,
+                filename,
+                url: token.map(|token| self.share_url(&token)),
+            })
+            .collect();
+        Ok((files, next))
+    }
+
+    /// Builds a share URL using only the configured application origin and stored token.
+    fn share_url(&self, token: &str) -> String {
+        let mut url = self.public_base.clone();
+        url.set_path(&format!("/f/{token}"));
+        url.into()
+    }
+
+    /// Projects persisted metadata and the original link, even after revocation.
+    fn ready(&self, row: UploadRow) -> Result<CompletedUpload, UploadError> {
+        Ok(CompletedUpload {
+            id: row.id.to_string(),
+            size: row
+                .verified_size
+                .context("ready upload has no verified size")?,
+            media_type: row
+                .verified_media_type
+                .context("ready upload has no verified media type")?,
+            share_url: self.share_url(&row.share_token.context("ready upload has no share token")?),
+            share_active: row.share_revoked_at.is_none(),
+        })
     }
 
     /// Processes one due row, returning whether a deletion was attempted.
@@ -478,6 +661,7 @@ impl Uploads {
             bucket: "test-bucket".into(),
             origin,
             max_bytes,
+            public_base: Url::parse("https://files.example.test").unwrap(),
         }
     }
 }
@@ -532,17 +716,46 @@ async fn upload_by_id(pool: &PgPool, owner: i64, id: i64) -> Result<UploadRow, U
     ))
 }
 
-/// Projects the persisted metadata of a ready row into the completion response.
-fn ready(row: UploadRow) -> Result<CompletedUpload, UploadError> {
-    Ok(CompletedUpload {
-        id: row.id.to_string(),
-        size: row
-            .verified_size
-            .context("ready upload has no verified size")?,
-        media_type: row
-            .verified_media_type
-            .context("ready upload has no verified media type")?,
-    })
+/// Accepts an application origin, allowing HTTP only in development.
+fn public_base(value: &str, production: bool) -> Result<Url> {
+    let url = Url::parse(value).context("APP_PUBLIC_BASE_URL must be an HTTP(S) origin")?;
+    let origin = url.origin().ascii_serialization();
+    ensure!(
+        (value == origin || value.strip_suffix('/') == Some(origin.as_str()))
+            && (url.scheme() == "https" || (!production && url.scheme() == "http")),
+        "APP_PUBLIC_BASE_URL must be an HTTP(S) origin (HTTPS in production)"
+    );
+    Ok(url)
+}
+
+/// Recognizes only narrow raster signatures; this is not full image decoding.
+fn raster_type(prefix: &[u8]) -> Option<&'static str> {
+    if prefix.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
+        && prefix.len() >= 24
+        && prefix[16..20] != [0; 4]
+        && prefix[20..24] != [0; 4]
+    {
+        Some("image/png")
+    } else if prefix.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
+/// Builds an ASCII Content-Disposition with an RFC 8187 UTF-8 filename.
+fn attachment(name: &str) -> String {
+    use std::fmt::Write;
+
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            encoded.push(char::from(byte));
+        } else {
+            write!(encoded, "%{byte:02X}").expect("writing to String cannot fail");
+        }
+    }
+    format!("attachment; filename=\"download\"; filename*=UTF-8''{encoded}")
 }
 
 /// Returns the terminal error for an upload that can no longer become ready.
@@ -553,6 +766,18 @@ fn expired() -> UploadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only supported raster signatures can opt into inline rendering.
+    #[test]
+    fn raster_preview_allowlist() {
+        assert_eq!(raster_type(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(raster_type(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(raster_type(b"GIF89a"), None);
+        assert_eq!(
+            raster_type(b"<svg xmlns='http://www.w3.org/2000/svg'>"),
+            None
+        );
+    }
 
     /// Checks the actual AWS SDK signature and the browser's required headers.
     #[tokio::test]
