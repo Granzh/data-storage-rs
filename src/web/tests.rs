@@ -1,3 +1,5 @@
+mod uploads;
+
 use axum::{
     body::{Body, to_bytes},
     http::{Method, Request},
@@ -89,7 +91,7 @@ async fn health_and_unauthenticated_upload_need_no_database() {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://localhost/unused")
         .unwrap();
-    let app = router(AppState::new(pool, browser()).unwrap());
+    let app = test_router(pool);
     let health = request(&app, Method::GET, "/healthz", "", String::new()).await;
     assert_eq!(health.status(), StatusCode::OK);
     let upload = request(&app, Method::GET, "/upload", "", String::new()).await;
@@ -117,8 +119,8 @@ async fn postgres_sessions_work_across_replicas(pool: PgPool) {
         .connect_with((*pool.connect_options()).clone())
         .await
         .unwrap();
-    let first = router(AppState::new(pool.clone(), browser()).unwrap());
-    let second = router(AppState::new(other_pool, browser()).unwrap());
+    let first = test_router(pool.clone());
+    let second = test_router(other_pool);
 
     let login_page = request(&first, Method::GET, "/login", "", String::new()).await;
     assert_eq!(login_page.status(), StatusCode::OK);
@@ -262,4 +264,10 @@ async fn postgres_sessions_work_across_replicas(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+}
+
+/// Builds a router for tests that do not access object storage.
+fn test_router(pool: PgPool) -> Router {
+    let uploads = Uploads::test_at("http://127.0.0.1:1".into(), 100);
+    router(AppState::new(pool, browser(), uploads).unwrap())
 }
