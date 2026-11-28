@@ -22,6 +22,11 @@ use crate::{
     config::BrowserConfig,
 };
 
+/// Shared database, cookie settings, and password-verification resources.
+///
+/// Each instance has a valid dummy password hash for checks without a matching
+/// user. Clones share the database pool, dummy hash, and four verification
+/// permits; cloning does not increase the concurrency limit.
 #[derive(Clone)]
 pub struct AppState {
     pool: PgPool,
@@ -31,6 +36,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Constructs router state with a fresh dummy hash and four available
+    /// password-verification permits, without querying the database.
+    ///
+    /// Pass validated browser settings and a pool targeting the migrated schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dummy password cannot be generated or hashed.
     pub fn new(pool: PgPool, browser: BrowserConfig) -> anyhow::Result<Self> {
         Ok(Self {
             pool,
@@ -40,6 +53,15 @@ impl AppState {
         })
     }
 
+    /// Looks up a session by the hash of the configured session cookie's token.
+    ///
+    /// An absent or malformed cookie returns `Ok(None)` without a query.
+    /// A lookup returns `Ok(Some(_))` only for an unexpired session joined to
+    /// an existing user; no match returns `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates database query or row decoding failures.
     async fn session(&self, jar: &CookieJar) -> WebResult<Option<Session>> {
         let Some(token) = self.browser.read_token(jar, CookieKind::Session) else {
             return Ok(None);
@@ -55,12 +77,20 @@ impl AppState {
     }
 }
 
+/// The account name and CSRF token read from an unexpired session.
+///
+/// The migrated schema guarantees a normalized username and a 32-byte token.
+/// The `Vec` field does not independently enforce the token length.
 #[derive(sqlx::FromRow)]
 struct Session {
     username: String,
     csrf_token: Vec<u8>,
 }
 
+/// A user's database ID paired with the stored password hash for that same user.
+///
+/// Account creation stores a salted Argon2id PHC string. Row decoding checks
+/// only the field types, not whether the hash string can be verified.
 #[derive(sqlx::FromRow)]
 struct Credentials {
     id: i64,
@@ -74,6 +104,8 @@ enum CookieKind {
 }
 
 impl BrowserConfig {
+    /// Returns the static name for this cookie kind and mode, using the
+    /// `__Host-` prefix only when secure cookies are enabled.
     fn cookie_name(self, kind: CookieKind) -> &'static str {
         match (self.secure, kind) {
             (true, CookieKind::Session) => "__Host-session",
@@ -83,6 +115,11 @@ impl BrowserConfig {
         }
     }
 
+    /// Builds a host-only cookie for `kind` with the supplied value, root path,
+    /// `HttpOnly`, and `SameSite=Lax`; `Secure` follows the browser settings.
+    ///
+    /// Pass a cookie-safe value (an encoded token for issuance). This helper
+    /// sets no expiration and does not validate the token.
     fn cookie(self, kind: CookieKind, value: String) -> Cookie<'static> {
         Cookie::build((self.cookie_name(kind), value))
             .path("/")
@@ -92,17 +129,27 @@ impl BrowserConfig {
             .build()
     }
 
+    /// Builds an expired, empty cookie with the same name, host scope, and path
+    /// as the cookie issued for `kind`, so a browser can remove it.
     fn clear_cookie(self, kind: CookieKind) -> Cookie<'static> {
         let mut cookie = self.cookie(kind, String::new());
         cookie.make_removal();
         cookie
     }
 
+    /// Decodes the token in the configured cookie for `kind`, returning `None`
+    /// if it is missing or malformed. This does not authenticate the token.
     fn read_token(self, jar: &CookieJar, kind: CookieKind) -> Option<Token> {
         auth::decode_token(jar.get(self.cookie_name(kind))?.value())
     }
 }
 
+/// Builds the application router with its state installed and ready to serve.
+///
+/// The supplied state must use the intended database and cookie configuration.
+/// The router installs health, login, logout, upload-page, and stylesheet routes,
+/// redirects `/` to `/upload`, limits form extraction to 8 KiB, and layers on
+/// response headers and request logging.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
@@ -116,6 +163,11 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Runs the next Axum service and returns its response with no-store caching,
+/// anti-sniffing, no-referrer, and content security headers set.
+///
+/// Logs the method, matched route template (or `<unmatched>`), status, and elapsed
+/// time without logging the URL or body.
 async fn response_headers_and_log(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let route = request.extensions().get::<MatchedPath>().cloned();
@@ -147,6 +199,7 @@ async fn response_headers_and_log(request: Request, next: Next) -> Response {
     response
 }
 
+/// Serves the bundled stylesheet as UTF-8 CSS without accessing request state.
 async fn stylesheet() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
@@ -154,6 +207,12 @@ async fn stylesheet() -> impl IntoResponse {
     )
 }
 
+/// Redirects an authenticated browser to `/upload`; otherwise returns a 200
+/// sign-in form with a fresh CSRF cookie.
+///
+/// # Errors
+///
+/// Propagates session lookup and token generation failures.
 async fn login_page(State(state): State<AppState>, jar: CookieJar) -> WebResult<Response> {
     if state.session(&jar).await?.is_some() {
         return Ok(Redirect::to("/upload").into_response());
@@ -161,6 +220,14 @@ async fn login_page(State(state): State<AppState>, jar: CookieJar) -> WebResult<
     login_form(&state, jar, StatusCode::OK, None)
 }
 
+/// Renders the sign-in page with the supplied status and optional error message.
+///
+/// Pass a status that can carry the HTML body. The returned form and login
+/// cookie contain the same fresh CSRF token; the cookie has a 10-minute max age.
+///
+/// # Errors
+///
+/// Returns an error if token generation fails.
 fn login_form(
     state: &AppState,
     jar: CookieJar,
@@ -173,6 +240,10 @@ fn login_form(
     Ok((jar.add(cookie), (status, pages::login(&csrf, error))).into_response())
 }
 
+/// The required username, password, and CSRF fields decoded from a login form.
+///
+/// Deserialization yields strings, not validated credentials or proof of CSRF.
+/// [`login`] checks those values before creating a session.
 #[derive(Deserialize)]
 struct LoginForm {
     username: String,
@@ -180,6 +251,22 @@ struct LoginForm {
     csrf: String,
 }
 
+/// Authenticates a decoded sign-in form and starts a new session.
+///
+/// Success requires a matching login CSRF cookie, a username that normalizes
+/// to an existing account, and a password within the byte limit that matches
+/// the stored hash. On success, the handler
+/// commits a new session and removes any session named by the prior cookie in
+/// the same transaction, issues a fresh session cookie, clears the login CSRF
+/// cookie, and redirects to `/upload`.
+///
+/// Returns a refreshed form with 403 for invalid CSRF, 503 when no password
+/// verification slot is available, or 401 for rejected credentials.
+///
+/// # Errors
+///
+/// Propagates failures from database access, password verification or its
+/// background task, and token generation.
 async fn login(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -265,11 +352,23 @@ async fn login(
     Ok((jar, Redirect::to("/upload")).into_response())
 }
 
+/// The required CSRF string decoded from a sign-out form.
+///
+/// The value is untrusted until [`logout`] matches it to the active session.
 #[derive(Deserialize)]
 struct LogoutForm {
     csrf: String,
 }
 
+/// Ends the browser's active session if the decoded form carries matching CSRF.
+///
+/// Redirects to `/login` without changing cookies when there is no active
+/// session. Returns 403 without deleting the session on CSRF mismatch. On
+/// success, deletes the session, expires its cookie, and redirects to `/login`.
+///
+/// # Errors
+///
+/// Propagates database lookup or deletion failures.
 async fn logout(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -296,6 +395,15 @@ async fn logout(
     Ok((jar, Redirect::to("/login")).into_response())
 }
 
+/// Deletes the session matching the hash of the raw token using `executor`.
+///
+/// The executor must have access to the migrated sessions table. Success means
+/// the statement completed, even if no row matched; the caller remains
+/// responsible for committing any enclosing transaction.
+///
+/// # Errors
+///
+/// Propagates database execution failures.
 async fn delete_session<'a>(
     executor: impl sqlx::PgExecutor<'a>,
     token: &Token,
@@ -307,6 +415,14 @@ async fn delete_session<'a>(
     Ok(())
 }
 
+/// Renders the upload placeholder and a sign-out form for an active session.
+///
+/// Uses the session's username and encoded CSRF token. Redirects to `/login`
+/// when the request does not identify an active session.
+///
+/// # Errors
+///
+/// Propagates lookup failures and rejects a stored CSRF token of the wrong length.
 async fn upload_page(State(state): State<AppState>, jar: CookieJar) -> WebResult<Response> {
     let Some(session) = state.session(&jar).await? else {
         return Ok(Redirect::to("/login").into_response());
@@ -320,21 +436,27 @@ async fn upload_page(State(state): State<AppState>, jar: CookieJar) -> WebResult
 
 type WebResult<T> = Result<T, WebError>;
 
+/// An internal handler failure retaining the underlying error for server logs.
+///
+/// Its HTTP representation is always a generic 500 page without the error details.
 struct WebError(anyhow::Error);
 
 impl From<anyhow::Error> for WebError {
+    /// Wraps the internal error without discarding its context.
     fn from(error: anyhow::Error) -> Self {
         Self(error)
     }
 }
 
 impl From<sqlx::Error> for WebError {
+    /// Wraps a database error as an internal handler failure for logging.
     fn from(error: sqlx::Error) -> Self {
         Self(error.into())
     }
 }
 
 impl IntoResponse for WebError {
+    /// Logs the internal error and returns a generic HTTP 500 HTML response.
     fn into_response(self) -> Response {
         tracing::error!(error = %self.0, "request failed");
         (

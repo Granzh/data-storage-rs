@@ -13,6 +13,10 @@ use crate::config::{ServeConfig, setting};
 
 static MIGRATOR: Migrator = sqlx::migrate!();
 
+/// Parsed CLI arguments selecting exactly one supported subcommand.
+///
+/// Parsing requires a username argument for `create-user`; username and
+/// environment validation happen when the selected command runs.
 #[derive(Parser)]
 #[command(about = "File sharing application")]
 struct Cli {
@@ -30,6 +34,15 @@ enum Command {
     CreateUser { username: String },
 }
 
+/// Parses the command line, initializes JSON logging, and runs the selected command.
+///
+/// `RUST_LOG` must be a valid filter if set and defaults to `info`. Clap handles
+/// help and argument errors by exiting before command execution.
+///
+/// # Errors
+///
+/// Returns configuration or command failures. Success means the command
+/// completed, including graceful shutdown for `serve`.
 #[tokio::main]
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
@@ -51,6 +64,15 @@ async fn main() -> Result<()> {
     }
 }
 
+/// Opens a PostgreSQL pool using `DATABASE_URL` and a five-second acquire timeout.
+///
+/// `APP_DB_MAX_CONNECTIONS` must be a positive `u32` if set and defaults to 10.
+/// The pool has established an initial connection on success; this does not
+/// apply migrations.
+///
+/// # Errors
+///
+/// Returns an error for missing or invalid configuration or a failed connection.
 async fn connect() -> Result<PgPool> {
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL is required")?;
     let max_connections = setting("APP_DB_MAX_CONNECTIONS", "10")?
@@ -68,6 +90,18 @@ async fn connect() -> Result<PgPool> {
         .context("connecting to PostgreSQL")
 }
 
+/// Creates a user in the migrated PostgreSQL database and prints their normalized name.
+///
+/// The username must satisfy [`auth::normalize_username`]. The password and
+/// confirmation are read from the terminal and must match. The password must
+/// contain at least 12 Unicode scalar values and no more than
+/// [`auth::MAX_PASSWORD_BYTES`] UTF-8 bytes. On success, the database stores the
+/// normalized username and a salted password hash, not the plaintext password.
+///
+/// # Errors
+///
+/// Returns an error for invalid input, terminal or hashing failures, an
+/// existing username, or a database failure.
 async fn create_user(username: &str) -> Result<()> {
     let username = auth::normalize_username(username).context(
         "username must be 1 to 64 ASCII letters, digits, periods, underscores, or hyphens",
@@ -97,6 +131,15 @@ async fn create_user(username: &str) -> Result<()> {
     Ok(())
 }
 
+/// Serves HTTP on the configured address using a pool for the migrated database.
+///
+/// Pass validated server settings; this function does not apply migrations.
+/// On successful shutdown, HTTP connections have drained and the pool is closed.
+///
+/// # Errors
+///
+/// Returns an error if shutdown-handler setup, application initialization,
+/// listener setup, or serving fails.
 async fn serve(config: ServeConfig, pool: PgPool) -> Result<()> {
     let shutdown = shutdown_signal().context("installing shutdown signal handlers")?;
     let app = web::router(web::AppState::new(pool.clone(), config.browser)?);
@@ -110,6 +153,14 @@ async fn serve(config: ServeConfig, pool: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Prepares a shutdown future for a Tokio runtime with I/O enabled.
+///
+/// On Unix it waits for Ctrl+C or SIGTERM; on Windows it waits for Ctrl+C.
+/// A Unix Ctrl+C listener error is logged and also completes the future.
+///
+/// # Errors
+///
+/// Returns an error if synchronous signal registration fails.
 fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
