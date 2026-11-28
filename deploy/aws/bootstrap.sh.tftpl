@@ -1,0 +1,83 @@
+#!/bin/bash
+set -euo pipefail
+dnf install -y docker
+install -d -m 0755 /etc/data-storage /usr/local/libexec
+curl --fail --silent --show-error --retry 5 \
+  https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+  -o /etc/data-storage/rds-ca.pem
+chmod 0644 /etc/data-storage/rds-ca.pem
+
+cat >/etc/data-storage/service.env <<'EOF'
+APP_ENV=production
+APP_BIND=0.0.0.0:3000
+APP_PUBLIC_BASE_URL=${public_origin}
+APP_S3_BUCKET=${bucket}
+APP_S3_ORIGIN=${storage_origin}
+AWS_REGION=${region}
+EOF
+
+cat >/usr/local/libexec/data-storage-prepare <<'EOF'
+#!/bin/bash
+set -euo pipefail
+umask 077
+export AWS_DEFAULT_REGION='${region}'
+export AWS_PAGER=""
+export DOCKER_CONFIG=/run/data-storage/docker
+mkdir -p "$DOCKER_CONFIG"
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+image=$(aws ssm get-parameter --name '${image_parameter}' --query Parameter.Value --output text)
+if [[ "$image" != '${registry}/'* || ! "$image" =~ @sha256:[a-f0-9]{64}$ ]]; then
+  echo "Unexpected release image reference" >&2
+  exit 1
+fi
+aws ecr get-login-password | docker login --username AWS --password-stdin '${registry}' >/dev/null
+docker pull "$image"
+printf '%s\n' "$image" >/run/data-storage/image
+aws secretsmanager get-secret-value --secret-id '${runtime_secret_arn}' \
+  --query SecretString --output text | python3 -c '
+import json, sys, urllib.parse
+secret = json.load(sys.stdin)
+user, password = [urllib.parse.quote(secret[key], safe="") for key in ("username", "password")]
+print(f"DATABASE_URL=postgresql://{user}:{password}@${db_host}:5432/storage?sslmode=verify-full&sslrootcert=/rds-ca.pem")
+' >/run/data-storage/database.env
+EOF
+chmod 0755 /usr/local/libexec/data-storage-prepare
+
+cat >/usr/local/libexec/data-storage-run <<'EOF'
+#!/bin/bash
+set -euo pipefail
+exec docker run --rm --name data-storage --network host \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --env-file /etc/data-storage/service.env \
+  --env-file /run/data-storage/database.env \
+  --mount type=bind,src=/etc/data-storage/rds-ca.pem,dst=/rds-ca.pem,readonly \
+  "$(cat /run/data-storage/image)"
+EOF
+chmod 0755 /usr/local/libexec/data-storage-run
+
+cat >/etc/systemd/system/data-storage.service <<'EOF'
+[Unit]
+Description=Data storage application
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+RuntimeDirectory=data-storage
+RuntimeDirectoryMode=0700
+ExecStartPre=-/usr/bin/docker rm -f data-storage
+ExecStartPre=/usr/local/libexec/data-storage-prepare
+ExecStart=/usr/local/libexec/data-storage-run
+ExecStop=/usr/bin/docker stop --time 30 data-storage
+Restart=always
+RestartSec=15
+TimeoutStartSec=10min
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now docker
+systemctl enable --now data-storage

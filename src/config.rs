@@ -15,9 +15,8 @@ pub struct BrowserConfig {
 
 /// The HTTP listener address and browser settings for a server instance.
 ///
-/// [`Self::from_env`] guarantees a loopback address when secure cookies are
-/// disabled, and validates the session TTL. Direct construction does not
-/// enforce either condition.
+/// [`Self::from_env`] requires loopback when secure cookies are disabled unless
+/// explicitly opted into a private development network, and validates the TTL.
 pub struct ServeConfig {
     pub bind_addr: SocketAddr,
     pub browser: BrowserConfig,
@@ -44,8 +43,13 @@ impl ServeConfig {
         let bind_addr: SocketAddr = setting("APP_BIND", "127.0.0.1:3000")?
             .parse()
             .context("APP_BIND must be a socket address")?;
-        if !secure && !bind_addr.ip().is_loopback() {
-            bail!("development mode requires a loopback APP_BIND");
+        if !secure
+            && !bind_addr.ip().is_loopback()
+            && setting("APP_DEV_ALLOW_NON_LOOPBACK", "false")? != "true"
+        {
+            bail!(
+                "development mode requires a loopback APP_BIND unless APP_DEV_ALLOW_NON_LOOPBACK=true"
+            );
         }
         let session_ttl_seconds = setting("APP_SESSION_TTL_SECONDS", "28800")?
             .parse()

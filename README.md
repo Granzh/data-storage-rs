@@ -2,7 +2,39 @@
 
 A single Rust binary serves an Axum/Tokio web app and provides database migration and account creation commands. Pages are rendered on the server. The upload page uses JavaScript to send file bytes directly to private S3 storage with progress reporting.
 
-## Run locally
+## Run locally with Docker Compose
+
+Install Docker with the Compose plugin. From the repository root:
+
+```sh
+cp .env.example .env
+docker compose up --build -d
+docker compose ps -a
+docker compose exec app-a data-storage create-user testuser
+```
+
+In PowerShell, use `Copy-Item .env.example .env`. The example values are disposable local credentials, not production secrets. If you change `LOCAL_DB_PASSWORD`, use URL-safe characters (the value is also interpolated into `DATABASE_URL`). The account command requires an interactive terminal and prompts twice for a password of at least 12 characters. Open **http://127.0.0.1:8080/login** (use `127.0.0.1`, not `localhost`, to match CORS). Sign in, upload a file, open or copy the link under **Your files**, then revoke it.
+
+Compose starts PostgreSQL and RustFS **1.0.7** (digest pinned), runs the one-shot `migrate` and `bucket-init` services, and starts two containers from the same Rust image behind Nginx. A healthy stack shows `migrate` and `bucket-init` exited with code 0. Only the two Nginx listeners are published, both on host loopback. PostgreSQL and object data persist across `docker compose down`; `docker compose down --volumes` deletes both named volumes and their data.
+
+The app uses `http://storage:9000` inside Compose for verification and cleanup, but the AWS SDK signs browser URLs for `http://127.0.0.1:9000`. The second Nginx listener proxies these requests to RustFS, preserving the original `Host` (including port), request path and query, and conditional headers. It streams PUT bodies rather than buffering the file. Do not replace the hostname, port, or path of a presigned URL. Set `APP_PORT` and `S3_PORT` in `.env` if the defaults are occupied. Compose is intentionally local HTTP; do not publish the application service ports or reuse its development settings outside this stack.
+
+### Verify failover and storage behavior
+
+With the stack running and `testuser` created, run this on the host with Python 3.9 or newer:
+
+```sh
+python scripts/compose-smoke.py testuser
+```
+
+Enter the test account password when prompted. Use `--app-port` and `--s3-port` for non-default ports; use `--project` or `--env-file` if you started Compose with those options. The test temporarily stops and starts replicas, so use it only on a disposable stack. It runs both scenarios:
+
+- Create on A and discard the response body after the server commits. Retry on B with the same session and key, inspect PostgreSQL for exactly one unchanged row, then complete concurrently on both replicas and assert that the share links match.
+- Sign in through the load balancer, send the file directly to the signed storage endpoint, stop the replica that created the upload, and finish with the original session on the other replica. Download through the share link, compare bytes, revoke, and verify a 404 without a redirect.
+
+The script also exercises RustFS through the storage proxy: browser CORS preflight and PUT response headers, rejection when the signed condition is missing, atomic create-only behavior for concurrent PUTs, and denial of anonymous reads. It prints the replica name and address from the proxy's local-only `X-Local-Upstream` response header, never share tokens or signed URLs. For startup diagnostics, use `docker compose logs migrate bucket-init` or `docker compose logs app-a app-b`.
+
+## Run locally without Compose
 
 Install stable Rust and start PostgreSQL 13 or later. Building the AWS SDK dependencies may require a native C toolchain and CMake. Create a local database, for example with `createdb -h localhost -U postgres file_storage`. Create a private, unversioned bucket on a local S3-compatible service that meets the requirements below. Set the following in PowerShell, substituting your local database and storage configuration.
 
@@ -23,14 +55,19 @@ Supply local-only credentials through the AWS SDK credential chain, such as `AWS
 
 ## Run behind an HTTPS load balancer
 
+For an AWS deployment with two private EC2 instances, HTTPS ALB, Multi-AZ RDS, and private S3, see the [Terraform deployment guide](deploy/aws/README.md).
+
 Build with `cargo build --locked --release` and deploy the same binary to both VMs. Run `data-storage migrate` once against the shared PostgreSQL database with a role that can apply the schema, then start `data-storage serve` on each VM. Run `data-storage create-user <username>` against that database to provision the first account.
+
+For container deployments, build the same binary with `docker build -t data-storage:release .`. The final image runs as an unprivileged user and defaults to `serve`; pass `migrate` as the command for a one-shot migration job. Supply production settings and workload credentials at runtime, use `APP_BIND=0.0.0.0:3000` inside the private container network, and leave `APP_S3_ENDPOINT` unset to use AWS S3. The Compose stack above is a local test environment, not a production deployment.
 
 Terminate public TLS at the load balancer, route traffic to a private app listener, redirect public HTTP to HTTPS, and use `GET /healthz` for instance health checks. The endpoint returns HTTP 200 while the HTTP server is accepting requests and does not query PostgreSQL. Give the process time to drain connections on SIGTERM or Ctrl+C. Both VMs use the same public hostname and database. Sticky sessions are unnecessary.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `DATABASE_URL` | Required | PostgreSQL URL. Use `sslmode=verify-full` and a trusted CA for production. |
-| `APP_ENV` | `production` | Uses secure cookies in production. `development` permits local HTTP on a loopback bind. |
+| `APP_ENV` | `production` | Uses secure cookies in production. `development` permits local HTTP on a loopback bind by default. |
+| `APP_DEV_ALLOW_NON_LOOPBACK` | `false` | Explicit development-only opt-in for private container networking. Never expose this listener outside the private network. |
 | `APP_BIND` | `127.0.0.1:3000` | HTTP listener address. Set it to the address the load balancer can reach. |
 | `APP_DB_MAX_CONNECTIONS` | `10` | Maximum PostgreSQL connections per running process. |
 | `APP_SESSION_TTL_SECONDS` | `28800` | Fixed session lifetime between 60 seconds and seven days. |
@@ -39,7 +76,7 @@ Terminate public TLS at the load balancer, route traffic to a private app listen
 | `AWS_REGION` | SDK region chain | Region of the bucket (must resolve). |
 | `APP_S3_BUCKET` | Required for `serve` | Private, unversioned bucket shared by all replicas. |
 | `APP_S3_ORIGIN` | Required for `serve` | Exact browser-facing storage origin, without a trailing slash. Used in the page's `connect-src` CSP and checked against each signed URL. HTTPS in production. |
-| `APP_S3_ENDPOINT` | Unset | Development-only custom endpoint. When set, the SDK uses path-style addressing. |
+| `APP_S3_ENDPOINT` | Unset | Development-only private endpoint for SDK storage operations. When set, the SDK uses path-style addressing and signs browser URLs against `APP_S3_ORIGIN`. Both must reach the same bucket. |
 | `RUST_LOG` | `info` | Filter for application JSON logs. Dependency diagnostics are not emitted because SDK and transport events can include signed URLs. |
 
 Passwords use salted Argon2id hashes. PostgreSQL stores a digest of each random session token, the session's CSRF token, and its expiry. The browser receives a host-only, HTTP-only, SameSite=Lax cookie. Production cookies also use Secure and the `__Host-` prefix. Sign-in has its own cookie-backed CSRF token, and sign-out checks the session's CSRF token before deleting the shared session. Expired sessions are rejected on read. A database maintenance job can remove them with `DELETE FROM sessions WHERE expires_at <= now()`.
