@@ -1,5 +1,9 @@
 use maud::{DOCTYPE, Markup, html};
 
+/// Wraps pre-rendered `content` in a complete HTML document with an escaped
+/// title, the shared stylesheet, and the site header.
+///
+/// `content` is inserted as markup, so it must already be safe to render.
 fn layout(title: &str, content: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -20,6 +24,10 @@ fn layout(title: &str, content: Markup) -> Markup {
     }
 }
 
+/// Renders the sign-in page with a hidden CSRF field and an optional error alert.
+///
+/// Supply the encoded token from the matching login cookie for a usable form.
+/// The token and error text are escaped, not validated.
 pub fn login(csrf: &str, error: Option<&str>) -> Markup {
     layout(
         "Sign in",
@@ -40,6 +48,10 @@ pub fn login(csrf: &str, error: Option<&str>) -> Markup {
     )
 }
 
+/// Renders the upload placeholder with the signed-in name and a sign-out form.
+///
+/// Supply the username and encoded CSRF token for the active session. Both
+/// values are escaped, and the page does not contain an upload form.
 pub fn upload(username: &str, csrf: &str) -> Markup {
     layout(
         "Upload files",
@@ -57,6 +69,8 @@ pub fn upload(username: &str, csrf: &str) -> Markup {
     )
 }
 
+/// Renders a complete error page with the title and message escaped as text
+/// and a link back to `/`. The caller sets the HTTP status separately.
 pub fn error(title: &str, message: &str) -> Markup {
     layout(
         title,
