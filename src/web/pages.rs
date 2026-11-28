@@ -1,5 +1,7 @@
 use maud::{DOCTYPE, Markup, html};
 
+use crate::uploads::OwnedShare;
+
 /// Wraps pre-rendered `content` in a complete HTML document with an escaped
 /// title, the shared stylesheet, and the site header.
 ///
@@ -52,7 +54,7 @@ pub fn login(csrf: &str, error: Option<&str>) -> Markup {
 ///
 /// Supply the username and encoded CSRF token for the active session. Both
 /// values are escaped. The upload script sends the bytes directly to storage.
-pub fn upload(username: &str, csrf: &str) -> Markup {
+pub fn upload(username: &str, csrf: &str, files: &[OwnedShare], next: Option<i64>) -> Markup {
     layout(
         "Upload files",
         html! {
@@ -74,6 +76,31 @@ pub fn upload(username: &str, csrf: &str) -> Markup {
                 p #upload-status role="status" {}
             }
             noscript { p { "Enable JavaScript to upload files directly to storage." } }
+            section {
+                h2 { "Your files" }
+                ul #share-list {
+                    @for file in files {
+                        li data-file-id=(file.id) {
+                            strong { (file.filename) }
+                            @if let Some(url) = &file.url {
+                                div {
+                                    a href=(url) rel="noreferrer" { "Open share link" }
+                                    " "
+                                    button.secondary type="button" data-share-action="copy" { "Copy link" }
+                                    " "
+                                    button.secondary type="button" data-share-action="revoke" { "Revoke link" }
+                                }
+                            } @else {
+                                p { "Link revoked" }
+                            }
+                        }
+                    }
+                }
+                p #share-status role="status" {}
+                @if let Some(before) = next {
+                    a href=(format!("/upload?before={before}")) { "Older files" }
+                }
+            }
             script src="/upload.js" type="module" {}
         },
     )

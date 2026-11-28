@@ -12,10 +12,11 @@ use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 
 use super::*;
 
-/// Stub S3 state for SDK HEAD and DELETE requests sent over HTTP.
+/// Stub S3 state for SDK HEAD, ranged GET, and DELETE requests sent over HTTP.
 #[derive(Default)]
 struct Storage {
     objects: Mutex<HashMap<String, i64>>,
+    prefixes: Mutex<HashMap<String, Vec<u8>>>,
     next_head: Mutex<Option<Arc<HeadGate>>>,
     fail_delete: AtomicBool,
     deletes: AtomicUsize,
@@ -44,7 +45,7 @@ impl StorageServer {
         let app = Router::new()
             .route(
                 "/test-bucket/{*key}",
-                axum::routing::head(head).delete(delete),
+                axum::routing::head(head).get(read_prefix).delete(delete),
             )
             .with_state(storage.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -94,13 +95,43 @@ async fn head(State(storage): State<Arc<Storage>>, Path(key): Path<String>) -> R
         Some(size) => (
             [
                 (header::CONTENT_LENGTH, size.to_string()),
-                (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                (header::CONTENT_TYPE, "image/png".to_owned()),
             ],
             StatusCode::OK,
         )
             .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// Returns only the requested prefix, independently of the false HEAD media type.
+async fn read_prefix(
+    State(storage): State<Arc<Storage>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(size) = storage.objects.lock().unwrap().get(&key).copied() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let length = size.min(24) as usize;
+    assert_eq!(headers[header::RANGE], format!("bytes=0-{}", length - 1));
+    let mut body = storage
+        .prefixes
+        .lock()
+        .unwrap()
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    body.resize(length, 0);
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [(
+            header::CONTENT_RANGE,
+            format!("bytes 0-{}/{size}", length - 1),
+        )],
+        body,
+    )
+        .into_response()
 }
 
 /// Deletes the stub object unless the test has enabled a simulated outage.
@@ -298,13 +329,11 @@ async fn postgres_upload_completion(pool: PgPool) {
     storage.store(&key, 42);
     let (first, second) =
         tokio::join!(owner.post(&app, &path, None), owner.post(&app, &path, None));
-    assert_eq!(
-        first,
-        (
-            StatusCode::OK,
-            json!({"id": id.to_string(), "size": 42, "media_type": "application/octet-stream"})
-        )
-    );
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(first.1["id"], id.to_string());
+    assert_eq!(first.1["size"], 42);
+    assert_eq!(first.1["media_type"], "application/octet-stream");
+    assert_eq!(first.1["share_active"], true);
     assert_eq!(first, second);
     // Age the ready row; cleanup must still leave its object untouched.
     sqlx::query("UPDATE files SET upload_expires_at = now(), put_expires_at = now() WHERE id = $1")
@@ -389,4 +418,127 @@ async fn make_due(pool: &PgPool, id: i64) {
             .bind(id).execute(pool).await.unwrap().rows_affected(),
         1
     );
+}
+
+/// Exercises public links, signed response overrides, and authorization on revocation.
+#[sqlx::test(migrator = "crate::MIGRATOR")]
+#[ignore = "requires PostgreSQL and a DATABASE_URL with permission to create test databases"]
+async fn postgres_share_links(pool: PgPool) {
+    let storage = StorageServer::start().await;
+    let app = storage.app(pool.clone());
+    let owner = Actor::create(&pool, "owner").await;
+    let other = Actor::create(&pool, "other").await;
+    let name = "résumé \"draft\".png";
+    let (_, created) = owner
+        .post(&app, "/api/uploads", Some(("attachment", name, 42)))
+        .await;
+    let (id, key) = upload_target(&created);
+    let complete = format!("/api/uploads/{id}/complete");
+    let revoke = format!("/api/uploads/{id}/revoke");
+    let forced_token = "a".repeat(64);
+    let forced_path = format!("/f/{forced_token}");
+    sqlx::query("UPDATE files SET share_token = $1 WHERE id = $2")
+        .bind(&forced_token)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        share_get(&app, &forced_path).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        owner.post(&app, &revoke, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    storage.store(&key, 42);
+    let (status, done) = owner.post(&app, &complete, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let link = url::Url::parse(done["share_url"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        link.origin().ascii_serialization(),
+        "https://files.example.test"
+    );
+    assert_eq!(link.path().strip_prefix("/f/").unwrap().len(), 64);
+    assert_ne!(link.path(), forced_path);
+    assert_eq!(owner.post(&app, &complete, None).await.1, done);
+
+    let response = share_get(&app, link.path()).await;
+    let query = download_query(&response);
+    assert_eq!(query["response-content-type"], "application/octet-stream");
+    assert_eq!(
+        query["response-content-disposition"],
+        "attachment; filename=\"download\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%22draft%22.png"
+    );
+
+    let (_, preview) = owner
+        .post(
+            &app,
+            "/api/uploads",
+            Some(("preview", "untrusted.html", 42)),
+        )
+        .await;
+    let (image_id, image_key) = upload_target(&preview);
+    storage.store(&image_key, 42);
+    storage.storage.prefixes.lock().unwrap().insert(
+        image_key,
+        b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01".to_vec(),
+    );
+    let (_, image) = owner
+        .post(&app, &format!("/api/uploads/{image_id}/complete"), None)
+        .await;
+    assert_eq!(image["media_type"], "image/png");
+    let image_link = url::Url::parse(image["share_url"].as_str().unwrap()).unwrap();
+    let query = download_query(&share_get(&app, image_link.path()).await);
+    assert_eq!(query["response-content-disposition"], "inline");
+    assert_eq!(query["response-content-type"], "image/png");
+
+    assert_eq!(
+        other.post(&app, &revoke, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        share_get(&app, link.path()).await.status(),
+        StatusCode::FOUND
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            owner.post(&app, &revoke, None).await,
+            (StatusCode::OK, json!({"share_active": false}))
+        );
+        let response = share_get(&app, link.path()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!response.headers().contains_key(header::LOCATION));
+    }
+    let (_, revoked) = owner.post(&app, &complete, None).await;
+    assert_eq!(revoked["share_url"], done["share_url"]);
+    assert_eq!(revoked["share_active"], false);
+    let owner_page =
+        html_body(request(&app, Method::GET, "/upload", &owner.cookie, String::new()).await).await;
+    assert!(owner_page.contains("Link revoked"));
+    assert!(!owner_page.contains(link.path()));
+    let other_page =
+        html_body(request(&app, Method::GET, "/upload", &other.cookie, String::new()).await).await;
+    assert!(!other_page.contains(image_link.path()));
+}
+
+/// Fetches a public share without login or redirect following.
+async fn share_get(app: &Router, path: &str) -> Response {
+    request(app, Method::GET, path, "", String::new()).await
+}
+
+/// Checks redirect safety and returns decoded signed query overrides for assertions.
+fn download_query(response: &Response) -> HashMap<String, String> {
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+    let location = &response.headers()[header::LOCATION];
+    assert!(location.is_sensitive());
+    let url = url::Url::parse(location.to_str().unwrap()).unwrap();
+    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(query["X-Amz-Expires"], "60");
+    assert_eq!(query["response-cache-control"], "private, no-store");
+    assert!(query.contains_key("X-Amz-Signature"));
+    query
 }

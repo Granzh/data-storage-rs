@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Instant};
 
 use axum::{
     Form, Json, Router,
-    extract::{DefaultBodyLimit, MatchedPath, Path, Request, State},
+    extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -168,6 +168,8 @@ pub fn router(state: AppState) -> Router {
         .route("/upload", get(upload_page))
         .route("/api/uploads", post(create_upload))
         .route("/api/uploads/{id}/complete", post(complete_upload))
+        .route("/api/uploads/{id}/revoke", post(revoke_share))
+        .route("/f/{token}", get(shared_file))
         .route("/app.css", get(stylesheet))
         .route("/upload.js", get(upload_script))
         .layer(DefaultBodyLimit::max(8 * 1024))
@@ -445,7 +447,11 @@ async fn delete_session<'a>(
 /// # Errors
 ///
 /// Propagates lookup failures and rejects a stored CSRF token of the wrong length.
-async fn upload_page(State(state): State<AppState>, jar: CookieJar) -> WebResult<Response> {
+async fn upload_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(page): Query<SharePage>,
+) -> WebResult<Response> {
     let Some(session) = state.session(&jar).await? else {
         return Ok(Redirect::to("/login").into_response());
     };
@@ -453,7 +459,53 @@ async fn upload_page(State(state): State<AppState>, jar: CookieJar) -> WebResult
         .csrf_token
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid stored CSRF token length"))?;
-    Ok(pages::upload(&session.username, &auth::encode_token(&csrf)).into_response())
+    let (files, next) = state
+        .uploads
+        .owned_shares(&state.pool, session.user_id, page.before)
+        .await
+        .map_err(|_| anyhow::anyhow!("loading owned share links failed"))?;
+    Ok(pages::upload(&session.username, &auth::encode_token(&csrf), &files, next).into_response())
+}
+
+/// Optional exclusive file ID for the next owner management page.
+#[derive(Deserialize)]
+struct SharePage {
+    before: Option<i64>,
+}
+
+/// Redirects a valid bearer link to storage without exposing it in logs.
+async fn shared_file(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, UploadError> {
+    match state.uploads.download(&state.pool, &token).await? {
+        Some(location) => Ok((StatusCode::FOUND, [(header::LOCATION, location)]).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            pages::error(
+                "File unavailable",
+                "This link is invalid or no longer active.",
+            ),
+        )
+            .into_response()),
+    }
+}
+
+/// Revokes a ready link only for its authenticated, CSRF-verified owner.
+async fn revoke_share(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    jar: CookieJar,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, UploadError> {
+    let owner = upload_owner(&state, &jar, &headers).await?;
+    if !Uploads::revoke(&state.pool, owner, id).await? {
+        return Err(UploadError::Client(
+            StatusCode::NOT_FOUND,
+            "File not found.",
+        ));
+    }
+    Ok(Json(serde_json::json!({ "share_active": false })))
 }
 
 /// Creates or replays an upload for the authenticated, CSRF-verified owner.
