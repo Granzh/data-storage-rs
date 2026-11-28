@@ -6,21 +6,26 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 argon2 = "0.5"
+aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "rustls"] }
 axum = "0.8"
 axum-extra = { version = "0.10", features = ["cookie"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+hex = "0.4"
 maud = { version = "0.27", features = ["axum"] }
 rand_core = { version = "0.6", features = ["std"] }
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "macros", "migrate"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "macros", "migrate", "time"] }
 subtle = "2"
 time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

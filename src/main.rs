@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod uploads;
 mod web;
 
 use std::{env, time::Duration};
@@ -142,13 +143,22 @@ async fn create_user(username: &str) -> Result<()> {
 /// listener setup, or serving fails.
 async fn serve(config: ServeConfig, pool: PgPool) -> Result<()> {
     let shutdown = shutdown_signal().context("installing shutdown signal handlers")?;
-    let app = web::router(web::AppState::new(pool.clone(), config.browser)?);
+    let uploads = uploads::Uploads::from_env(config.browser.secure).await?;
+    let app = web::router(web::AppState::new(
+        pool.clone(),
+        config.browser,
+        uploads.clone(),
+    )?);
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     tracing::info!(address = %listener.local_addr()?, secure_cookies = config.browser.secure, "listening");
-    axum::serve(listener, app)
+    let cleanup = tokio::spawn(uploads.cleanup_loop(pool.clone()));
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
-        .await?;
+        .await;
+    cleanup.abort();
+    let _ = cleanup.await;
     pool.close().await;
+    served?;
     tracing::info!("shutdown complete");
     Ok(())
 }

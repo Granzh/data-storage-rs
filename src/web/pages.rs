@@ -48,10 +48,10 @@ pub fn login(csrf: &str, error: Option<&str>) -> Markup {
     )
 }
 
-/// Renders the upload placeholder with the signed-in name and a sign-out form.
+/// Renders the signed-in account, direct-upload controls, and sign-out form.
 ///
 /// Supply the username and encoded CSRF token for the active session. Both
-/// values are escaped, and the page does not contain an upload form.
+/// values are escaped. The upload script sends the bytes directly to storage.
 pub fn upload(username: &str, csrf: &str) -> Markup {
     layout(
         "Upload files",
@@ -64,7 +64,17 @@ pub fn upload(username: &str, csrf: &str) -> Markup {
                 }
             }
             h1 { "Upload files" }
-            p { "File uploads are currently unavailable." }
+            form #upload-form {
+                input type="hidden" name="csrf" value=(csrf);
+                label for="upload-file" { "File" }
+                input #upload-file type="file" required disabled;
+                button #upload-submit type="submit" disabled { "Upload" }
+                button #upload-reset.secondary type="button" hidden { "Start over" }
+                progress #upload-progress max="100" value="0" aria-label="Upload progress" {}
+                p #upload-status role="status" {}
+            }
+            noscript { p { "Enable JavaScript to upload files directly to storage." } }
+            script src="/upload.js" type="module" {}
         },
     )
 }

@@ -5,9 +5,9 @@ mod tests;
 use std::{sync::Arc, time::Instant};
 
 use axum::{
-    Form, Router,
-    extract::{DefaultBodyLimit, MatchedPath, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    Form, Json, Router,
+    extract::{DefaultBodyLimit, MatchedPath, Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use crate::{
     auth::{self, Token},
     config::BrowserConfig,
+    uploads::{CompletedUpload, CreateUpload, CreatedUpload, UploadError, Uploads},
 };
 
 /// Shared database, cookie settings, and password-verification resources.
@@ -31,6 +32,7 @@ use crate::{
 pub struct AppState {
     pool: PgPool,
     browser: BrowserConfig,
+    uploads: Uploads,
     dummy_hash: Arc<str>,
     password_slots: Arc<Semaphore>,
 }
@@ -39,15 +41,16 @@ impl AppState {
     /// Constructs router state with a fresh dummy hash and four available
     /// password-verification permits, without querying the database.
     ///
-    /// Pass validated browser settings and a pool targeting the migrated schema.
+    /// Pass validated browser and storage settings and a pool targeting the migrated schema.
     ///
     /// # Errors
     ///
     /// Returns an error if the dummy password cannot be generated or hashed.
-    pub fn new(pool: PgPool, browser: BrowserConfig) -> anyhow::Result<Self> {
+    pub fn new(pool: PgPool, browser: BrowserConfig, uploads: Uploads) -> anyhow::Result<Self> {
         Ok(Self {
             pool,
             browser,
+            uploads,
             dummy_hash: auth::hash_password(&auth::random_token()?)?.into(),
             password_slots: Arc::new(Semaphore::new(4)),
         })
@@ -67,7 +70,7 @@ impl AppState {
             return Ok(None);
         };
         Ok(sqlx::query_as(
-            "SELECT u.username, s.csrf_token
+            "SELECT u.id AS user_id, u.username, s.csrf_token
              FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = $1 AND s.expires_at > now()",
         )
@@ -77,12 +80,13 @@ impl AppState {
     }
 }
 
-/// The account name and CSRF token read from an unexpired session.
+/// The account ID, name, and CSRF token read from an unexpired session.
 ///
 /// The migrated schema guarantees a normalized username and a 32-byte token.
 /// The `Vec` field does not independently enforce the token length.
 #[derive(sqlx::FromRow)]
 struct Session {
+    user_id: i64,
     username: String,
     csrf_token: Vec<u8>,
 }
@@ -147,19 +151,30 @@ impl BrowserConfig {
 /// Builds the application router with its state installed and ready to serve.
 ///
 /// The supplied state must use the intended database and cookie configuration.
-/// The router installs health, login, logout, upload-page, and stylesheet routes,
-/// redirects `/` to `/upload`, limits form extraction to 8 KiB, and layers on
+/// The router installs health, authentication, upload, and static asset routes,
+/// redirects `/` to `/upload`, limits form and JSON extraction to 8 KiB, and layers on
 /// response headers and request logging.
 pub fn router(state: AppState) -> Router {
+    let csp = HeaderValue::from_str(&format!(
+        "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self' {}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        state.uploads.origin
+    ))
+    .expect("validated S3 origin is an ASCII header value");
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/", get(|| async { Redirect::to("/upload") }))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/upload", get(upload_page))
+        .route("/api/uploads", post(create_upload))
+        .route("/api/uploads/{id}/complete", post(complete_upload))
         .route("/app.css", get(stylesheet))
+        .route("/upload.js", get(upload_script))
         .layer(DefaultBodyLimit::max(8 * 1024))
-        .layer(middleware::from_fn(response_headers_and_log))
+        .layer(middleware::from_fn_with_state(
+            csp,
+            response_headers_and_log,
+        ))
         .with_state(state)
 }
 
@@ -168,7 +183,11 @@ pub fn router(state: AppState) -> Router {
 ///
 /// Logs the method, matched route template (or `<unmatched>`), status, and elapsed
 /// time without logging the URL or body.
-async fn response_headers_and_log(request: Request, next: Next) -> Response {
+async fn response_headers_and_log(
+    State(csp): State<HeaderValue>,
+    request: Request,
+    next: Next,
+) -> Response {
     let method = request.method().clone();
     let route = request.extensions().get::<MatchedPath>().cloned();
     let start = Instant::now();
@@ -183,12 +202,7 @@ async fn response_headers_and_log(request: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        ),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     tracing::info!(
         %method,
         route = route.as_ref().map_or("<unmatched>", MatchedPath::as_str),
@@ -204,6 +218,14 @@ async fn stylesheet() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         include_str!("web/app.css"),
+    )
+}
+
+/// Serves the bundled direct-upload client as UTF-8 JavaScript.
+async fn upload_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("web/upload.js"),
     )
 }
 
@@ -415,7 +437,7 @@ async fn delete_session<'a>(
     Ok(())
 }
 
-/// Renders the upload placeholder and a sign-out form for an active session.
+/// Renders the direct-upload and sign-out forms for an active session.
 ///
 /// Uses the session's username and encoded CSRF token. Redirects to `/login`
 /// when the request does not identify an active session.
@@ -432,6 +454,61 @@ async fn upload_page(State(state): State<AppState>, jar: CookieJar) -> WebResult
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid stored CSRF token length"))?;
     Ok(pages::upload(&session.username, &auth::encode_token(&csrf)).into_response())
+}
+
+/// Creates or replays an upload for the authenticated, CSRF-verified owner.
+async fn create_upload(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(input): Json<CreateUpload>,
+) -> Result<Json<CreatedUpload>, UploadError> {
+    let owner = upload_owner(&state, &jar, &headers).await?;
+    let key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    Ok(Json(
+        state.uploads.create(&state.pool, owner, key, input).await?,
+    ))
+}
+
+/// Completes an owner-scoped upload or returns its persisted verified metadata.
+async fn complete_upload(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    jar: CookieJar,
+    headers: HeaderMap,
+) -> Result<Json<CompletedUpload>, UploadError> {
+    let owner = upload_owner(&state, &jar, &headers).await?;
+    Ok(Json(state.uploads.complete(&state.pool, owner, id).await?))
+}
+
+/// Returns the session owner only when the request presents that session's CSRF token.
+async fn upload_owner(
+    state: &AppState,
+    jar: &CookieJar,
+    headers: &HeaderMap,
+) -> Result<i64, UploadError> {
+    let session = state
+        .session(jar)
+        .await
+        .map_err(|error| error.0)?
+        .ok_or(UploadError::Client(
+            StatusCode::UNAUTHORIZED,
+            "Sign in to upload files.",
+        ))?;
+    if !headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| auth::csrf_matches(&session.csrf_token, value))
+    {
+        return Err(UploadError::Client(
+            StatusCode::FORBIDDEN,
+            "Invalid CSRF token. Reload the page and try again.",
+        ));
+    }
+    Ok(session.user_id)
 }
 
 type WebResult<T> = Result<T, WebError>;
