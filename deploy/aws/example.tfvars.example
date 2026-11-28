@@ -1,0 +1,7 @@
+region             = "us-west-2"
+availability_zones = ["us-west-2a", "us-west-2b"]
+domain             = "files.example.com"
+certificate_arn    = "arn:aws:acm:us-west-2:111122223333:certificate/00000000-0000-0000-0000-000000000000"
+runtime_secret_arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:data-storage/runtime-XXXXXX"
+container_image    = "111122223333.dkr.ecr.us-west-2.amazonaws.com/data-storage@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+enable_traffic     = false

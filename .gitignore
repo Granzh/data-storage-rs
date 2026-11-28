@@ -1,3 +1,12 @@
 /target/
 /.cargo-cache/
 .env
+**/.terraform/
+/.terraform-tools/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+*.tfbackend
+/deploy/aws/backend.tf

@@ -1,0 +1,92 @@
+name: data-storage
+
+x-app: &app
+  image: data-storage:local
+  build: .
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment:
+    APP_ENV: development
+    APP_BIND: 0.0.0.0:3000
+    APP_DEV_ALLOW_NON_LOOPBACK: "true"
+    APP_PUBLIC_BASE_URL: http://127.0.0.1:${APP_PORT:-8080}
+    APP_S3_ORIGIN: http://127.0.0.1:${S3_PORT:-9000}
+    APP_S3_ENDPOINT: http://storage:9000
+    APP_S3_BUCKET: local-files
+    AWS_REGION: us-east-1
+    AWS_ACCESS_KEY_ID: ${LOCAL_S3_ACCESS_KEY:?copy .env.example to .env}
+    AWS_SECRET_ACCESS_KEY: ${LOCAL_S3_SECRET_KEY:?copy .env.example to .env}
+    DATABASE_URL: postgres://storage:${LOCAL_DB_PASSWORD:?copy .env.example to .env}@db:5432/storage
+
+services:
+  proxy:
+    image: nginx:1.28-alpine
+    depends_on: [app-a, app-b]
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+      - "127.0.0.1:${S3_PORT:-9000}:9000"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+  app-a:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      bucket-init:
+        condition: service_completed_successfully
+
+  app-b:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      bucket-init:
+        condition: service_completed_successfully
+
+  migrate:
+    <<: *app
+    command: [migrate]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: storage
+      POSTGRES_USER: storage
+      POSTGRES_PASSWORD: ${LOCAL_DB_PASSWORD:?copy .env.example to .env}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "storage", "-d", "storage"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  storage:
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    environment:
+      RUSTFS_ACCESS_KEY: ${LOCAL_S3_ACCESS_KEY:?copy .env.example to .env}
+      RUSTFS_SECRET_KEY: ${LOCAL_S3_SECRET_KEY:?copy .env.example to .env}
+      RUSTFS_CONSOLE_ENABLE: "false"
+    volumes:
+      - object-data:/data
+
+  bucket-init:
+    image: curlimages/curl:8.17.0
+    depends_on: [storage]
+    environment:
+      LOCAL_S3_ACCESS_KEY: ${LOCAL_S3_ACCESS_KEY:?copy .env.example to .env}
+      LOCAL_S3_SECRET_KEY: ${LOCAL_S3_SECRET_KEY:?copy .env.example to .env}
+      ALLOWED_ORIGIN: http://127.0.0.1:${APP_PORT:-8080}
+    entrypoint: ["/bin/sh", "/init-bucket.sh"]
+    volumes:
+      - ./deploy/init-bucket.sh:/init-bucket.sh:ro
+
+volumes:
+  postgres-data:
+  object-data:

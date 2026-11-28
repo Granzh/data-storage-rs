@@ -37,6 +37,7 @@ const SHARE_PAGE_SIZE: usize = 30;
 #[derive(Clone)]
 pub(crate) struct Uploads {
     client: Client,
+    signer: Client,
     bucket: String,
     pub(crate) origin: String,
     max_bytes: i64,
@@ -189,14 +190,23 @@ impl Uploads {
             // The browser supplies the body, so do not calculate a checksum
             // for the empty SDK body used to construct the signature.
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired);
-        if !endpoint.is_empty() {
-            builder = builder.endpoint_url(endpoint).force_path_style(true);
+        let (client, signer) = if !endpoint.is_empty() {
+            let builder = builder.force_path_style(true);
+            // Server operations use the private endpoint. Presigning is
+            // local and binds the URL to the browser-facing origin instead.
+            (
+                Client::from_conf(builder.clone().endpoint_url(endpoint).build()),
+                Client::from_conf(builder.endpoint_url(&origin_value).build()),
+            )
         } else {
             // Use AWS endpoint resolution, not an inherited custom S3 endpoint.
             builder.set_endpoint_url(None);
-        }
+            let client = Client::from_conf(builder.build());
+            (client.clone(), client)
+        };
         Ok(Self {
-            client: Client::from_conf(builder.build()),
+            client,
+            signer,
             bucket,
             public_base,
             origin: origin_value,
@@ -292,7 +302,7 @@ impl Uploads {
             .expires_in(Duration::from_secs(remaining.min(PUT_TTL_SECONDS as u64)))
             .build()?;
         let request = self
-            .client
+            .signer
             .put_object()
             .bucket(&self.bucket)
             .key(key)
@@ -495,7 +505,7 @@ impl Uploads {
         let config = PresigningConfig::expires_in(Duration::from_secs(DOWNLOAD_TTL_SECONDS))
             .context("invalid download signing duration")?;
         let request = self
-            .client
+            .signer
             .get_object()
             .bucket(&self.bucket)
             .key(key)
@@ -656,8 +666,10 @@ impl Uploads {
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .retry_config(RetryConfig::disabled())
             .build();
+        let client = Client::from_conf(config);
         Self {
-            client: Client::from_conf(config),
+            signer: client.clone(),
+            client,
             bucket: "test-bucket".into(),
             origin,
             max_bytes,
