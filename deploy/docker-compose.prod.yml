@@ -12,6 +12,14 @@ services:
       - ./.env
     environment:
       APP_BIND: 0.0.0.0:3000
+      PGSSLROOTCERT: /run/certs/selectel-postgres-ca.pem
+    volumes:
+      - type: bind
+        source: ./selectel-postgres-ca.pem
+        target: /run/certs/selectel-postgres-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
       - "3000:3000"
     healthcheck:

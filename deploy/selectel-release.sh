@@ -16,6 +16,12 @@ if [[ $SERVER_1_IP == "$SERVER_2_IP" || $APP_DIR != /* || ! $APP_IMAGE =~ @sha25
 fi
 
 compose_file=$(dirname -- "$0")/docker-compose.prod.yml
+postgres_ca=$(mktemp)
+trap 'rm -f "$postgres_ca"' EXIT
+curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+    --location --retry 3 --connect-timeout 10 --max-time 45 \
+    --output "$postgres_ca" https://storage.dbaas.selcloud.ru/CA.pem
+openssl crl2pkcs7 -nocrl -certfile "$postgres_ca" -out /dev/null
 
 remote() {
     local server=$1 argument command=
@@ -36,6 +42,16 @@ prepare() {
         umask 077
         cat > .docker-compose.prod.yml.next
     ' sh "$APP_DIR" < "$compose_file"
+
+    remote "$server" sh -c '
+        set -eu
+        cd "$1"
+        ca=$(mktemp .postgres-ca.XXXXXX)
+        trap '\''rm -f "$ca"'\'' EXIT
+        cat > "$ca"
+        chmod 0644 "$ca"
+        mv -f "$ca" selectel-postgres-ca.pem
+    ' sh "$APP_DIR" < "$postgres_ca"
 
     printf '%s\n' "$REGISTRY_PASSWORD" |
         remote "$server" docker login "$REGISTRY_URL" --username "$REGISTRY_USERNAME" --password-stdin
