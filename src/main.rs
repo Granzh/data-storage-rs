@@ -47,6 +47,12 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
+    // SQLx's verify-ca verifier uses the process default. The AWS SDK and
+    // SQLx enable different providers, so Rustls cannot choose automatically.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("failed to install the Rustls ring crypto provider"))?;
+
     let filter = EnvFilter::try_new(setting("RUST_LOG", "info")?).context("invalid RUST_LOG")?;
     tracing_subscriber::registry()
         .with(filter)

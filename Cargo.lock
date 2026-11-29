@@ -925,6 +925,7 @@ dependencies = [
  "maud",
  "rand_core",
  "rpassword",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "sha2 0.10.9",
