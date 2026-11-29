@@ -76,16 +76,18 @@ Terminate public TLS at the load balancer, route traffic to a private app listen
 | `AWS_REGION` | SDK region chain | Region of the bucket (must resolve). |
 | `APP_S3_BUCKET` | Required for `serve` | Private, unversioned bucket shared by all replicas. |
 | `APP_S3_ORIGIN` | Required for `serve` | Exact browser-facing storage origin, without a trailing slash. Used in the page's `connect-src` CSP and checked against each signed URL. HTTPS in production. |
-| `APP_S3_ENDPOINT` | Unset | Development-only private endpoint for SDK storage operations. When set, the SDK uses path-style addressing and signs browser URLs against `APP_S3_ORIGIN`. Both must reach the same bucket. |
+| `APP_S3_ENDPOINT` | Unset | Optional S3 API origin. In production a custom endpoint must be HTTPS and uses virtual-hosted addressing. In development a custom endpoint uses path-style addressing, with browser URLs signed against `APP_S3_ORIGIN`. Both must reach the same bucket. |
 | `RUST_LOG` | `info` | Filter for application JSON logs. Dependency diagnostics are not emitted because SDK and transport events can include signed URLs. |
 
 Passwords use salted Argon2id hashes. PostgreSQL stores a digest of each random session token, the session's CSRF token, and its expiry. The browser receives a host-only, HTTP-only, SameSite=Lax cookie. Production cookies also use Secure and the `__Host-` prefix. Sign-in has its own cookie-backed CSRF token, and sign-out checks the session's CSRF token before deleting the shared session. Expired sessions are rejected on read. A database maintenance job can remove them with `DELETE FROM sessions WHERE expires_at <= now()`.
 
 ## Object storage
 
-Production uses an AWS S3 general-purpose bucket in its own region. Use a bucket name without dots for the normal virtual-hosted HTTPS endpoint, for example `APP_S3_ORIGIN=https://my-file-storage.s3.us-west-2.amazonaws.com` (use the endpoint for your AWS region and partition). Keep S3 Block Public Access enabled and bucket ownership enforced. Use an IAM workload role resolved by the AWS SDK; give it `s3:PutObject`, `s3:GetObject` (for HEAD, ranged reads and presigned downloads), and `s3:DeleteObject` on `arn:aws:s3:::BUCKET/uploads/*`, and `s3:ListBucket` on the dedicated bucket so HEAD of a missing object returns 404 rather than 403.
+With the default endpoint, production uses an AWS S3 general-purpose bucket in its own region. Use a bucket name without dots for the normal virtual-hosted HTTPS endpoint, for example `APP_S3_ORIGIN=https://my-file-storage.s3.us-west-2.amazonaws.com` (use the endpoint for your AWS region and partition). Keep S3 Block Public Access enabled and bucket ownership enforced. Use an IAM workload role resolved by the AWS SDK; give it `s3:PutObject`, `s3:GetObject` (for HEAD, ranged reads and presigned downloads), and `s3:DeleteObject` on `arn:aws:s3:::BUCKET/uploads/*`, and `s3:ListBucket` on the dedicated bucket so HEAD of a missing object returns 404 rather than 403.
 
 Keep versioning and Object Lock off so deletion actually removes the object. Do not let other writers overwrite or delete app-managed keys; as defense in depth, a bucket policy can deny writes to `uploads/*` lacking `s3:if-none-match`. Do not apply an expiration lifecycle rule to the upload prefix: ready and pending files use the same prefix.
+
+For Selectel S3, use a private bucket with Virtual-Hosted addressing. Set `APP_S3_ENDPOINT=https://s3.<pool>.storage.selcloud.ru`, `APP_S3_ORIGIN=https://<bucket>.s3.<pool>.storage.selcloud.ru` and `AWS_REGION=<pool>` using the values for your bucket. Inject the Selectel S3 key pair through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 Configure bucket CORS with the **app's** public origin, not the S3 origin. For example:
 

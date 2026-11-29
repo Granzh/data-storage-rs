@@ -149,7 +149,7 @@ impl IntoResponse for UploadError {
 impl Uploads {
     /// Loads S3 settings and the default AWS region/credential provider chain.
     ///
-    /// Production uses AWS endpoint resolution and an HTTPS browser origin.
+    /// Production supports AWS endpoint resolution or a custom HTTPS virtual-hosted endpoint.
     /// Development can opt into a custom, path-style S3 endpoint.
     pub(crate) async fn from_env(production: bool) -> Result<Self> {
         let bucket = setting("APP_S3_BUCKET", "")?;
@@ -167,10 +167,18 @@ impl Uploads {
             "APP_S3_ORIGIN must be an HTTP(S) origin without a trailing slash (HTTPS in production)"
         );
         let endpoint = setting("APP_S3_ENDPOINT", "")?;
-        ensure!(
-            !production || endpoint.is_empty(),
-            "APP_S3_ENDPOINT is only supported in development"
-        );
+        if production && !endpoint.is_empty() {
+            let base = Url::parse(&endpoint).context("APP_S3_ENDPOINT must be an HTTPS origin")?;
+            ensure!(
+                base.scheme() == "https" && base.origin().ascii_serialization() == endpoint,
+                "APP_S3_ENDPOINT must be an HTTPS origin without a trailing slash"
+            );
+            let host = endpoint.trim_start_matches("https://");
+            ensure!(
+                origin_value == format!("https://{bucket}.{host}"),
+                "APP_S3_ORIGIN must match the virtual-hosted bucket on APP_S3_ENDPOINT"
+            );
+        }
         let max_bytes = setting("APP_MAX_FILE_BYTES", "104857600")?
             .parse::<i64>()
             .context("APP_MAX_FILE_BYTES must be an integer")?;
@@ -190,7 +198,7 @@ impl Uploads {
             // The browser supplies the body, so do not calculate a checksum
             // for the empty SDK body used to construct the signature.
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired);
-        let (client, signer) = if !endpoint.is_empty() {
+        let (client, signer) = if !production && !endpoint.is_empty() {
             let builder = builder.force_path_style(true);
             // Server operations use the private endpoint. Presigning is
             // local and binds the URL to the browser-facing origin instead.
@@ -199,8 +207,8 @@ impl Uploads {
                 Client::from_conf(builder.endpoint_url(&origin_value).build()),
             )
         } else {
-            // Use AWS endpoint resolution, not an inherited custom S3 endpoint.
-            builder.set_endpoint_url(None);
+            // Use the explicit endpoint or restore default AWS endpoint resolution.
+            builder.set_endpoint_url((!endpoint.is_empty()).then_some(endpoint));
             let client = Client::from_conf(builder.build());
             (client.clone(), client)
         };
