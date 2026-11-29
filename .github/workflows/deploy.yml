@@ -2,17 +2,30 @@ name: Deploy to Selectel VPS
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selectel-production
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     outputs:
       image_digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check release script syntax
+        run: bash -n deploy/selectel-release.sh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -35,90 +48,45 @@ jobs:
             ${{ vars.REGISTRY_URL }}/${{ vars.IMAGE_NAME }}:${{ github.sha }}
             ${{ vars.REGISTRY_URL }}/${{ vars.IMAGE_NAME }}:latest
 
-  migrate:
+  deploy:
     needs: build-and-push
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SERVER_1_IP: ${{ vars.SERVER_1_IP }}
+      SERVER_2_IP: ${{ vars.SERVER_2_IP }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Configure SSH
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          SERVER_IP: ${{ vars.SERVER_1_IP }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -H "$SERVER_IP" >> ~/.ssh/known_hosts 2>/dev/null
+          : "${DEPLOY_SSH_KEY:?Missing DEPLOY_SSH_KEY secret}"
+          : "${SERVER_1_IP:?Missing SERVER_1_IP variable}"
+          : "${SERVER_2_IP:?Missing SERVER_2_IP variable}"
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          ssh-keygen -y -f ~/.ssh/id_ed25519 </dev/null >/dev/null
+          if [[ -n "$DEPLOY_KNOWN_HOSTS" ]]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            for server in "$SERVER_1_IP" "$SERVER_2_IP"; do
+              ssh-keyscan -T 10 -H "$server" >> ~/.ssh/known_hosts
+            done
+          fi
 
-      - name: Run database migrations once
+      - name: Run migrations and update both servers
         env:
-          SSH_USER: ${{ vars.DEPLOY_SSH_USER }}
-          SERVER_IP: ${{ vars.SERVER_1_IP }}
+          DEPLOY_SSH_USER: ${{ vars.DEPLOY_SSH_USER }}
           APP_DIR: ${{ vars.APP_DIR }}
           REGISTRY_URL: ${{ vars.REGISTRY_URL }}
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
           APP_IMAGE: ${{ vars.REGISTRY_URL }}/${{ vars.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image_digest }}
-        run: |
-          ssh -i ~/.ssh/id_ed25519 "${SSH_USER}@${SERVER_IP}" \
-            "REGISTRY_URL='${REGISTRY_URL}' REGISTRY_USERNAME='${REGISTRY_USERNAME}' REGISTRY_PASSWORD='${REGISTRY_PASSWORD}' APP_DIR='${APP_DIR}' APP_IMAGE='${APP_IMAGE}' bash -s" <<'EOF'
-            set -euo pipefail
-            cd "$APP_DIR"
-            printf '%s\n' "$REGISTRY_PASSWORD" | docker login "$REGISTRY_URL" -u "$REGISTRY_USERNAME" --password-stdin
-
-            if grep -q '^APP_IMAGE=' .env 2>/dev/null; then
-              sed -i "s|^APP_IMAGE=.*|APP_IMAGE=${APP_IMAGE}|" .env
-            else
-              printf 'APP_IMAGE=%s\n' "$APP_IMAGE" >> .env
-            fi
-
-            docker compose -p data-storage -f docker-compose.prod.yml pull app
-            docker compose -p data-storage -f docker-compose.prod.yml run --rm --no-deps app migrate
-          EOF
-
-  deploy:
-    needs: migrate
-    runs-on: ubuntu-latest
-    strategy:
-      max-parallel: 1
-      fail-fast: true
-      matrix:
-        server:
-          - ${{ vars.SERVER_1_IP }}
-          - ${{ vars.SERVER_2_IP }}
-    steps:
-      - name: Configure SSH
-        env:
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          SERVER_IP: ${{ matrix.server }}
-        run: |
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -H "$SERVER_IP" >> ~/.ssh/known_hosts 2>/dev/null
-
-      - name: Rolling update over SSH
-        env:
-          SSH_USER: ${{ vars.DEPLOY_SSH_USER }}
-          SERVER_IP: ${{ matrix.server }}
-          APP_DIR: ${{ vars.APP_DIR }}
-          REGISTRY_URL: ${{ vars.REGISTRY_URL }}
-          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-          APP_IMAGE: ${{ vars.REGISTRY_URL }}/${{ vars.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image_digest }}
-        run: |
-          ssh -i ~/.ssh/id_ed25519 "${SSH_USER}@${SERVER_IP}" \
-            "REGISTRY_URL='${REGISTRY_URL}' REGISTRY_USERNAME='${REGISTRY_USERNAME}' REGISTRY_PASSWORD='${REGISTRY_PASSWORD}' APP_DIR='${APP_DIR}' APP_IMAGE='${APP_IMAGE}' bash -s" <<'EOF'
-            set -euo pipefail
-            cd "$APP_DIR"
-            printf '%s\n' "$REGISTRY_PASSWORD" | docker login "$REGISTRY_URL" -u "$REGISTRY_USERNAME" --password-stdin
-
-            if grep -q '^APP_IMAGE=' .env 2>/dev/null; then
-              sed -i "s|^APP_IMAGE=.*|APP_IMAGE=${APP_IMAGE}|" .env
-            else
-              printf 'APP_IMAGE=%s\n' "$APP_IMAGE" >> .env
-            fi
-
-            docker compose -p data-storage -f docker-compose.prod.yml pull app
-            docker compose -p data-storage -f docker-compose.prod.yml up -d --no-deps --wait app
-            docker compose -p data-storage -f docker-compose.prod.yml ps app
-          EOF
+        run: bash deploy/selectel-release.sh
