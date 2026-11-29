@@ -10,10 +10,9 @@ Install Docker with the Compose plugin. From the repository root:
 cp .env.example .env
 docker compose up --build -d
 docker compose ps -a
-docker compose exec app-a data-storage create-user testuser
 ```
 
-In PowerShell, use `Copy-Item .env.example .env`. The example values are disposable local credentials, not production secrets. If you change `LOCAL_DB_PASSWORD`, use URL-safe characters (the value is also interpolated into `DATABASE_URL`). The account command requires an interactive terminal and prompts twice for a password of at least 12 characters. Open **http://127.0.0.1:8080/login** (use `127.0.0.1`, not `localhost`, to match CORS). Sign in, upload a file, open or copy the link under **Your files**, then revoke it.
+In PowerShell, use `Copy-Item .env.example .env`. The example values are disposable local credentials, not production secrets. If you change `LOCAL_DB_PASSWORD`, use URL-safe characters (the value is also interpolated into `DATABASE_URL`). Open **http://127.0.0.1:8080/login** (use `127.0.0.1`, not `localhost`, to match CORS) and choose **Create an account**. Once you've signed in, upload a file, open or copy the link under **Your files**, then revoke it.
 
 Compose starts PostgreSQL and RustFS **1.0.7** (digest pinned), runs the one-shot `migrate` and `bucket-init` services, and starts two containers from the same Rust image behind Nginx. A healthy stack shows `migrate` and `bucket-init` exited with code 0. Only the two Nginx listeners are published, both on host loopback. PostgreSQL and object data persist across `docker compose down`; `docker compose down --volumes` deletes both named volumes and their data.
 
@@ -47,17 +46,24 @@ $env:APP_S3_BUCKET = 'file-storage-local'
 $env:APP_S3_ENDPOINT = 'http://127.0.0.1:9000'
 $env:APP_S3_ORIGIN = 'http://127.0.0.1:9000'
 cargo run --locked -- migrate
-cargo run --locked -- create-user testuser
 cargo run --locked -- serve
 ```
 
-Supply local-only credentials through the AWS SDK credential chain, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in your shell. In a POSIX shell, use `export NAME='value'` for each setting. The user command prompts for a password twice without echoing it. Choose a password of at least 12 characters. Open `http://127.0.0.1:3000/login` and sign in as `testuser` to reach the upload page. Usernames are case-insensitive ASCII.
+Supply local-only credentials through the AWS SDK credential chain, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in your shell. In a POSIX shell, use `export NAME='value'` for each setting. Open `http://127.0.0.1:3000/login` to register and sign in.
+
+## Create an account
+
+1. Follow **Create an account** on the sign-in page, or open `/register` directly. No invitation or existing account is required.
+2. Enter a username and type the same password twice. Usernames are case-insensitive and must be 1–64 ASCII letters, digits, periods, underscores, or hyphens. Passwords must be at least 12 characters and at most 1024 UTF-8 bytes.
+3. After registration, the app returns you to `/login` and confirms the account was created. Sign in with the new credentials. The account is available on every replica that uses the same PostgreSQL database.
+
+To provision an account manually, run `data-storage create-user <username>` (or `docker compose exec app-a data-storage create-user <username>` in the local stack). It prompts for the password twice without echoing it and uses the same rules as web registration.
 
 ## Run behind an HTTPS load balancer
 
 For an AWS deployment with two private EC2 instances, HTTPS ALB, Multi-AZ RDS, and private S3, see the [Terraform deployment guide](deploy/aws/README.md).
 
-Build with `cargo build --locked --release` and deploy the same binary to both VMs. Run `data-storage migrate` once against the shared PostgreSQL database with a role that can apply the schema, then start `data-storage serve` on each VM. Run `data-storage create-user <username>` against that database to provision the first account.
+Build with `cargo build --locked --release` and deploy the same binary to both VMs. Run `data-storage migrate` once against the shared PostgreSQL database with a role that can apply the schema, then start `data-storage serve` on each VM.
 
 For container deployments, build the same binary with `docker build -t data-storage:release .`. The final image runs as an unprivileged user and defaults to `serve`; pass `migrate` as the command for a one-shot migration job. Supply production settings and workload credentials at runtime, use `APP_BIND=0.0.0.0:3000` inside the private container network, and leave `APP_S3_ENDPOINT` unset to use AWS S3. The Compose stack above is a local test environment, not a production deployment.
 
@@ -79,7 +85,7 @@ Terminate public TLS at the load balancer, route traffic to a private app listen
 | `APP_S3_ENDPOINT` | Unset | Optional S3 API origin. In production a custom endpoint must be HTTPS and uses virtual-hosted addressing. In development a custom endpoint uses path-style addressing, with browser URLs signed against `APP_S3_ORIGIN`. Both must reach the same bucket. |
 | `RUST_LOG` | `info` | Filter for application JSON logs. Dependency diagnostics are not emitted because SDK and transport events can include signed URLs. |
 
-Passwords use salted Argon2id hashes. PostgreSQL stores a digest of each random session token, the session's CSRF token, and its expiry. The browser receives a host-only, HTTP-only, SameSite=Lax cookie. Production cookies also use Secure and the `__Host-` prefix. Sign-in has its own cookie-backed CSRF token, and sign-out checks the session's CSRF token before deleting the shared session. Expired sessions are rejected on read. A database maintenance job can remove them with `DELETE FROM sessions WHERE expires_at <= now()`.
+Passwords use salted Argon2id hashes. PostgreSQL stores a digest of each random session token, the session's CSRF token, and its expiry. The browser receives a host-only, HTTP-only, SameSite=Lax cookie. Production cookies also use Secure and the `__Host-` prefix. Registration and sign-in each have their own cookie-backed CSRF token, and sign-out checks the session's CSRF token before deleting the shared session. Expired sessions are rejected on read. A database maintenance job can remove them with `DELETE FROM sessions WHERE expires_at <= now()`.
 
 ## Object storage
 
@@ -142,4 +148,4 @@ cargo test --locked
 cargo test --locked -- --ignored
 ```
 
-Run the last command with `DATABASE_URL` set to a disposable PostgreSQL server and a role that can create databases. SQLx applies the embedded migrations to fresh test databases. The tests exercise shared sessions, upload ownership, idempotency, verification, cleanup races, and public link access and revocation. They use the AWS SDK against a loopback HEAD/ranged GET/DELETE stub and do not require an AWS account.
+Run the last command with `DATABASE_URL` set to a disposable PostgreSQL server and a role that can create databases. SQLx applies the embedded migrations to fresh test databases. The tests exercise registration and sign-in across replicas, concurrent registration, shared sessions, upload ownership, idempotency, verification, cleanup races, and public link access and revocation. Storage tests use the AWS SDK against a loopback HEAD/ranged GET/DELETE stub and do not require an AWS account.

@@ -1,4 +1,5 @@
 mod pages;
+mod register;
 #[cfg(test)]
 mod tests;
 
@@ -23,10 +24,10 @@ use crate::{
     uploads::{CompletedUpload, CreateUpload, CreatedUpload, UploadError, Uploads},
 };
 
-/// Shared database, cookie settings, and password-verification resources.
+/// Shared database, cookie settings, and password-hashing resources.
 ///
 /// Each instance has a valid dummy password hash for checks without a matching
-/// user. Clones share the database pool, dummy hash, and four verification
+/// user. Clones share the database pool, dummy hash, and four password work
 /// permits; cloning does not increase the concurrency limit.
 #[derive(Clone)]
 pub struct AppState {
@@ -39,7 +40,7 @@ pub struct AppState {
 
 impl AppState {
     /// Constructs router state with a fresh dummy hash and four available
-    /// password-verification permits, without querying the database.
+    /// password work permits, without querying the database.
     ///
     /// Pass validated browser and storage settings and a pool targeting the migrated schema.
     ///
@@ -105,6 +106,8 @@ struct Credentials {
 enum CookieKind {
     Session,
     LoginCsrf,
+    RegisterCsrf,
+    RegistrationNotice,
 }
 
 impl BrowserConfig {
@@ -114,8 +117,12 @@ impl BrowserConfig {
         match (self.secure, kind) {
             (true, CookieKind::Session) => "__Host-session",
             (true, CookieKind::LoginCsrf) => "__Host-login-csrf",
+            (true, CookieKind::RegisterCsrf) => "__Host-register-csrf",
+            (true, CookieKind::RegistrationNotice) => "__Host-registration-notice",
             (false, CookieKind::Session) => "session",
             (false, CookieKind::LoginCsrf) => "login-csrf",
+            (false, CookieKind::RegisterCsrf) => "register-csrf",
+            (false, CookieKind::RegistrationNotice) => "registration-notice",
         }
     }
 
@@ -146,6 +153,14 @@ impl BrowserConfig {
     fn read_token(self, jar: &CookieJar, kind: CookieKind) -> Option<Token> {
         auth::decode_token(jar.get(self.cookie_name(kind))?.value())
     }
+
+    /// Issues a fresh, ten-minute token for a cookie-backed public form.
+    fn form_token(self, jar: CookieJar, kind: CookieKind) -> WebResult<(CookieJar, String)> {
+        let csrf = auth::encode_token(&auth::random_token()?);
+        let mut cookie = self.cookie(kind, csrf.clone());
+        cookie.set_max_age(time::Duration::minutes(10));
+        Ok((jar.add(cookie), csrf))
+    }
 }
 
 /// Builds the application router with its state installed and ready to serve.
@@ -164,6 +179,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/", get(|| async { Redirect::to("/upload") }))
         .route("/login", get(login_page).post(login))
+        .route("/register", get(register::page).post(register::submit))
         .route("/logout", post(logout))
         .route("/upload", get(upload_page))
         .route("/api/uploads", post(create_upload))
@@ -241,7 +257,15 @@ async fn login_page(State(state): State<AppState>, jar: CookieJar) -> WebResult<
     if state.session(&jar).await?.is_some() {
         return Ok(Redirect::to("/upload").into_response());
     }
-    login_form(&state, jar, StatusCode::OK, None)
+    let notice = CookieKind::RegistrationNotice;
+    let registered = jar.get(state.browser.cookie_name(notice)).is_some();
+    let jar = if registered {
+        jar.add(state.browser.clear_cookie(notice))
+    } else {
+        jar
+    };
+    let (jar, csrf) = state.browser.form_token(jar, CookieKind::LoginCsrf)?;
+    Ok((jar, pages::login(&csrf, None, registered)).into_response())
 }
 
 /// Renders the sign-in page with the supplied status and optional error message.
@@ -258,10 +282,8 @@ fn login_form(
     status: StatusCode,
     error: Option<&str>,
 ) -> WebResult<Response> {
-    let csrf = auth::encode_token(&auth::random_token()?);
-    let mut cookie = state.browser.cookie(CookieKind::LoginCsrf, csrf.clone());
-    cookie.set_max_age(time::Duration::minutes(10));
-    Ok((jar.add(cookie), (status, pages::login(&csrf, error))).into_response())
+    let (jar, csrf) = state.browser.form_token(jar, CookieKind::LoginCsrf)?;
+    Ok((jar, (status, pages::login(&csrf, error, false))).into_response())
 }
 
 /// The required username, password, and CSRF fields decoded from a login form.

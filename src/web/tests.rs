@@ -1,3 +1,4 @@
+mod registration;
 mod uploads;
 
 use axum::{

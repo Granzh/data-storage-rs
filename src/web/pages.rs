@@ -1,6 +1,6 @@
 use maud::{DOCTYPE, Markup, html};
 
-use crate::uploads::OwnedShare;
+use crate::{auth, uploads::OwnedShare};
 
 /// Wraps pre-rendered `content` in a complete HTML document with an escaped
 /// title, the shared stylesheet, and the site header.
@@ -30,13 +30,16 @@ fn layout(title: &str, content: Markup) -> Markup {
 ///
 /// Supply the encoded token from the matching login cookie for a usable form.
 /// The token and error text are escaped, not validated.
-pub fn login(csrf: &str, error: Option<&str>) -> Markup {
+pub fn login(csrf: &str, error: Option<&str>, registered: bool) -> Markup {
     layout(
         "Sign in",
         html! {
             h1 { "Sign in" }
             @if let Some(message) = error {
                 p class="error" role="alert" { (message) }
+            }
+            @if registered {
+                p role="status" { "Account created. You can now sign in." }
             }
             form method="post" action="/login" {
                 input type="hidden" name="csrf" value=(csrf);
@@ -46,6 +49,42 @@ pub fn login(csrf: &str, error: Option<&str>) -> Markup {
                 input #password type="password" name="password" autocomplete="current-password" required;
                 button type="submit" { "Sign in" }
             }
+            p { a href="/register" { "Create an account" } }
+        },
+    )
+}
+
+/// Renders a registration form without echoing any submitted field values.
+pub fn register(csrf: &str, error: Option<&str>) -> Markup {
+    layout(
+        if error.is_some() {
+            "Registration error"
+        } else {
+            "Create an account"
+        },
+        html! {
+            h1 { "Create an account" }
+            @if let Some(message) = error {
+                p class="error" role="alert" { (message) }
+            }
+            form method="post" action="/register" {
+                input type="hidden" name="csrf" value=(csrf);
+                label for="username" { "Username" }
+                input #username name="username" autocomplete="username" maxlength="64"
+                    aria-describedby="username-help" required;
+                small #username-help { (auth::USERNAME_REQUIREMENTS) }
+                label for="password" { "Password" }
+                input #password type="password" name="password" autocomplete="new-password"
+                    aria-describedby="password-help" required;
+                small #password-help {
+                    "Use at least " (auth::MIN_PASSWORD_CHARS) " characters and at most "
+                    (auth::MAX_PASSWORD_BYTES) " UTF-8 bytes."
+                }
+                label for="confirmation" { "Confirm password" }
+                input #confirmation type="password" name="confirmation" autocomplete="new-password" required;
+                button type="submit" { "Create account" }
+            }
+            p { a href="/login" { "Sign in" } }
         },
     )
 }

@@ -6,9 +6,13 @@ use argon2::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 use subtle::ConstantTimeEq;
 
 pub const MAX_PASSWORD_BYTES: usize = 1024;
+pub const MIN_PASSWORD_CHARS: usize = 12;
+pub const USERNAME_REQUIREMENTS: &str =
+    "Username must be 1 to 64 ASCII letters, digits, periods, underscores, or hyphens.";
 pub type Token = [u8; 32];
 
 /// Returns the lowercase ASCII form of a username without trimming it.
@@ -25,6 +29,33 @@ pub fn normalize_username(username: &str) -> Option<String> {
         return None;
     }
     Some(username.to_ascii_lowercase())
+}
+
+/// Checks the password policy shared by registration and CLI account creation.
+pub fn validate_new_password(password: &str) -> std::result::Result<(), String> {
+    if password.len() <= MAX_PASSWORD_BYTES && password.chars().count() >= MIN_PASSWORD_CHARS {
+        Ok(())
+    } else {
+        Err(format!(
+            "Password must be at least {MIN_PASSWORD_CHARS} characters and at most {MAX_PASSWORD_BYTES} bytes."
+        ))
+    }
+}
+
+/// Inserts an account with a normalized username and a password hash.
+///
+/// A username conflict returns `false`, including when a different replica
+/// wins a concurrent insert. All other database failures propagate.
+pub async fn insert_user(pool: &PgPool, username: &str, hash: &str) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO users (username, password_hash) VALUES ($1, $2)
+         ON CONFLICT (username) DO NOTHING",
+    )
+    .bind(username)
+    .bind(hash)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Constructs an unkeyed Argon2id v1.3 instance with the library's default parameters.
